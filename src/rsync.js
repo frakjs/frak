@@ -1,11 +1,16 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parse } from './cli.js';
 import config, { locate as locateConfig } from './config.js';
 import debug from './debug.js';
+import humanize from './humanize.js';
+import * as ssh from './ssh.js';
 
 let backupPath = null;
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 /**
  * Generate rsync filters.
@@ -67,7 +72,7 @@ export function filters() {
  * @param {Object} options
  * @returns {Promise<{output: String, backupPath: String>}
  */
-export function exec(...options) {
+export async function exec(options = {}) {
     // Get the current command
     const { command, options: commandOptions } = parse(process.argv.slice(2));
     let source, destination;
@@ -101,6 +106,8 @@ export function exec(...options) {
         backup = [...backup, '--backup', `--backup-dir=${backupPath}`];
     }
 
+    const rshCommand = path.resolve(__dirname, '..', 'bin', 'frak-ssh-wrapper.js');
+
     const args = [
         'rsync',
         [
@@ -109,49 +116,59 @@ export function exec(...options) {
             '--no-owner',
             '--no-perms',
             '--no-times',
+            `--rsh=${rshCommand}`,
+            ...(rsyncPath ? [`--rsync-path=${rsyncPath}`] : []),
             '--human-readable',
             '--compress',
             '--checksum',
             '--itemize-changes',
             '--recursive',
             '--delete',
-            process.env.DEBUG ? '--rsh=ssh' : '--rsh=ssh -q',
-            `--rsync-path=${config['rsync_path'] ? config['rsync_path'] : 'rsync'}`,
-            '--filter=. -',
+            ...filters().map((f) => `--filter=${f}`),
             ...backup,
-            ...options,
+            ...(options.options || []),
             source,
             destination,
         ],
+        {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: {
+                DEBUG: process.env.DEBUG,
+                FRAK_SSH_CONTROL_PATH: ssh.controlPath,
+                FRAK_SUDO_PASS: config.password,
+                FRAK_BECOME: config.become === true ? 'root' : config.become,
+            },
+        },
     ];
 
     debug('rsync:', args);
-    debug(args.flat().join(' '));
+    debug(args.slice(0, 2).flat().join(' '));
     debug('filters:', filters());
 
     let output = '',
         stderr = '';
 
-    const rsync = spawn.apply(null, args);
+    const promise = new Promise((resolve, reject) => {
+        // const echo = spawn('echo', [filters().join('\n')]);
 
-    const echo = spawn('echo', [filters().join('\n')]);
+        const rsync = spawn.apply(null, args);
 
-    echo.stdout.pipe(rsync.stdin);
+        rsync.stdout.on('data', (data) => {
+            output += `${data}`;
 
-    rsync.stdout.on('data', (data) => {
-        output += `${data}`;
-    });
-    rsync.stderr.on('data', (data) => {
-        stderr += `${data}`;
-    });
+            if (options.humanize) {
+                const humanized = humanize(`${data}`);
+                humanized && console.log(humanized.trim());
+            }
+        });
+        rsync.stderr.on('data', (data) => {
+            stderr += `${data}`;
+        });
 
-    /* node:coverage disable */
-    rsync.stderr.on('data', (data) => {
-        process.stderr.write(`${data}`); // Print any errors from the child process
-    });
-    /* node:coverage enable */
+        rsync.stderr.on('data', (data) => {
+            process.stderr.write(`${data}`); // Print any errors from the child process
+        });
 
-    return new Promise((resolve, reject) => {
         rsync.on('exit', (code) => {
             if (code === 0) {
                 resolve({
@@ -159,10 +176,14 @@ export function exec(...options) {
                     backupPath,
                 });
             } else {
-                /* node:coverage disable */
                 reject(`rsync exited with code ${code}: ${stderr}`);
-                /* node:coverage enable */
             }
         });
+
+        rsync.stdin.end(config.password + '\n');
+
+        debug('wrote stdin');
     });
+
+    return promise;
 }
