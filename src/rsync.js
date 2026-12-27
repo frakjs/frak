@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parse } from './cli.js';
 import config, { locate as locateConfig } from './config.js';
 import debug from './debug.js';
@@ -8,6 +9,8 @@ import humanize from './humanize.js';
 import * as ssh from './ssh.js';
 
 let backupPath = null;
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 /**
  * Generate rsync filters.
@@ -103,27 +106,7 @@ export async function exec(options = {}) {
         backup = [...backup, '--backup', `--backup-dir=${backupPath}`];
     }
 
-    const rshCommand = `ssh -o ControlMaster=auto -o ControlPath=${ssh.controlPath}`;
-
-    let authDir = null;
-    let rsyncPath = null;
-
-    if (config.become) {
-        const becomeUser = config.become === true ? '' : String(config.become);
-
-        if (becomeUser && !/^[A-Za-z0-9._-]+$/.test(becomeUser)) {
-            throw new Error(`Invalid become user: ${becomeUser}`);
-        }
-
-        authDir = await ssh.createSudoAuth(config.password, config);
-        const userArgs = becomeUser ? `-u ${ssh.quote(becomeUser)}` : '';
-
-        rsyncPath = [
-            `SUDO_ASKPASS=${ssh.quote(`${authDir}/askpass`)}`,
-            `sudo -A -p '' -k ${userArgs}`.trim(),
-            'rsync',
-        ].join(' ');
-    }
+    const rshCommand = path.resolve(__dirname, '..', 'bin', 'frak-ssh-wrapper.js');
 
     const args = [
         'rsync',
@@ -141,14 +124,20 @@ export async function exec(options = {}) {
             '--itemize-changes',
             '--recursive',
             '--delete',
-            '--filter=. -',
+            ...filters().map((f) => `--filter=${f}`),
             ...backup,
             ...(options.options || []),
             source,
             destination,
         ],
         {
-            stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: {
+                DEBUG: process.env.DEBUG,
+                FRAK_SSH_CONTROL_PATH: ssh.controlPath,
+                FRAK_SUDO_PASS: config.password,
+                FRAK_BECOME: config.become === true ? 'root' : config.become,
+            },
         },
     ];
 
@@ -160,7 +149,7 @@ export async function exec(options = {}) {
         stderr = '';
 
     const promise = new Promise((resolve, reject) => {
-        const echo = spawn('echo', [filters().join('\n')]);
+        // const echo = spawn('echo', [filters().join('\n')]);
 
         const rsync = spawn.apply(null, args);
 
@@ -176,11 +165,9 @@ export async function exec(options = {}) {
             stderr += `${data}`;
         });
 
-        /* node:coverage disable */
         rsync.stderr.on('data', (data) => {
             process.stderr.write(`${data}`); // Print any errors from the child process
         });
-        /* node:coverage enable */
 
         rsync.on('exit', (code) => {
             if (code === 0) {
@@ -189,30 +176,14 @@ export async function exec(options = {}) {
                     backupPath,
                 });
             } else {
-                /* node:coverage disable */
                 reject(`rsync exited with code ${code}: ${stderr}`);
-                /* node:coverage enable */
             }
         });
 
-        // Write the filters to stdin. The sudo password is sent through a
-        // separate SSH connection into a private remote file, so rsync's stdin
-        // contains only protocol data.
-        echo.stdout.pipe(rsync.stdin);
-        // rsync.stdin.write(filters().join('\n'));
+        rsync.stdin.end(config.password + '\n');
 
         debug('wrote stdin');
     });
 
-    if (!authDir) {
-        return promise;
-    }
-
-    return promise.finally(async () => {
-        try {
-            await ssh.removeSudoAuth(authDir, config);
-        } catch (error) {
-            debug('failed to remove remote sudo auth directory', error);
-        }
-    });
+    return promise;
 }
